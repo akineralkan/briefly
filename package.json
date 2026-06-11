@@ -1,0 +1,24 @@
+{
+  "name": "briefly",
+  "version": "1.0.0",
+  "description": "A beautiful desktop library application for your book collection",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": ["library", "books", "epub", "pdf"],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "^41.3.0"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.17",
+    "epub2": "^3.0.2",
+    "pdf-parse": "^2.4.5",
+    "pdf-thumbnail": "^1.0.6",
+    "sharp": "^0.34.5"
+  }
+}
