@@ -17,6 +17,9 @@
   let originalSummary = null;
   let translatedSummary = null;
   let showingTranslation = false;
+  // Bulk generation state
+  let bulkRunning = false;
+  let bulkItems = [];   // current in-memory view of items
 
   const CATEGORY_COLORS = [
     '#7c6aef', '#4ecb71', '#e55555', '#f0a030', '#3b9dff',
@@ -56,6 +59,7 @@
     setupEventListeners();
     setupSummaryListeners();
     setupApiKeyListeners();
+    setupBulkListeners();
   }
 
   // ════════════════════════════════════════════════════════════════════════════
@@ -81,6 +85,7 @@
     categoryInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') addCategory(); if (e.key === 'Escape') categoryModal.style.display = 'none'; });
     categoryModal.addEventListener('click', (e) => { if (e.target === categoryModal) categoryModal.style.display = 'none'; });
     document.getElementById('btn-refresh').addEventListener('click', refreshLibrary);
+    document.getElementById('btn-bulk-generate').addEventListener('click', openBulkView);
 
     // Edit modal
     document.getElementById('btn-cancel-edit').addEventListener('click', closeEditModal);
@@ -213,6 +218,7 @@
   }
 
   function openSummaryView(book) {
+    if (bulkRunning) return; // prevent conflict with bulk generation
     console.log('[LLM] Opening summary view for book:', book.title, '(ID:', book.id, ')');
     summaryBook = book;
     summaryDepth = 'medium';
@@ -913,6 +919,353 @@
   }
 
   function capitalize(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : ''; }
+
+  // ════════════════════════════════════════════════════════════════════════════
+  // Bulk Generation
+  // ════════════════════════════════════════════════════════════════════════════
+
+  const bulkView = document.getElementById('bulk-view');
+  const DEPTHS = ['shallow', 'medium', 'deep'];
+
+  function setupBulkListeners() {
+    document.getElementById('btn-bulk-back').addEventListener('click', closeBulkView);
+    document.getElementById('btn-bulk-start').addEventListener('click', startBulkGeneration);
+    document.getElementById('btn-bulk-resume').addEventListener('click', startBulkGeneration);
+    document.getElementById('btn-bulk-pause').addEventListener('click', pauseBulkGeneration);
+    document.getElementById('btn-bulk-cancel').addEventListener('click', cancelBulkGeneration);
+    document.getElementById('btn-bulk-clear').addEventListener('click', clearBulkJob);
+
+    window.electronAPI.onBulkProgress((data) => handleBulkProgress(data));
+  }
+
+  async function openBulkView() {
+    if (isGenerating || isTranslating) return;
+    toolbar.style.display = 'none';
+    booksContainer.style.display = 'none';
+    emptyState.style.display = 'none';
+    loadingState.style.display = 'none';
+    summaryView.style.display = 'none';
+    bulkView.style.display = 'flex';
+
+    // Load current status
+    const { job, running } = await window.electronAPI.getBulkStatus();
+    bulkRunning = running;
+
+    if (job) {
+      bulkItems = job.items.map(it => ({ ...it }));
+      renderBulkBookList();
+      updateBulkStats();
+      updateBulkProgress();
+      if (running) {
+        setBulkUIState('running');
+      } else if (job.completedAt) {
+        setBulkUIState('completed');
+      } else {
+        setBulkUIState('paused');
+      }
+    } else {
+      bulkItems = [];
+      setBulkUIState('idle');
+      document.getElementById('bulk-progress-text').textContent = 'Ready to start';
+      document.getElementById('bulk-book-list').innerHTML = '';
+    }
+
+    // Update toolbar badge
+    updateBulkBadge(running);
+  }
+
+  function closeBulkView() {
+    bulkView.style.display = 'none';
+    toolbar.style.display = 'flex';
+    renderBooks();
+  }
+
+  async function startBulkGeneration() {
+    const result = await window.electronAPI.startBulkGeneration();
+    if (result.error) {
+      if (result.error.includes('API key')) { openSidebarSettings(); return; }
+      document.getElementById('bulk-progress-text').textContent = 'Error: ' + result.error;
+      return;
+    }
+    bulkRunning = true;
+    setBulkUIState('running');
+    updateBulkBadge(true);
+  }
+
+  async function pauseBulkGeneration() {
+    await window.electronAPI.pauseBulkGeneration();
+    document.getElementById('bulk-progress-text').textContent = 'Pausing after current operation...';
+    document.getElementById('btn-bulk-pause').disabled = true;
+  }
+
+  async function cancelBulkGeneration() {
+    await window.electronAPI.cancelBulkGeneration();
+    document.getElementById('bulk-progress-text').textContent = 'Cancelling...';
+    document.getElementById('btn-bulk-cancel').disabled = true;
+  }
+
+  async function clearBulkJob() {
+    if (bulkRunning) return;
+    const result = await window.electronAPI.clearBulkJob();
+    if (result.error) { document.getElementById('bulk-progress-text').textContent = result.error; return; }
+    bulkItems = [];
+    document.getElementById('bulk-book-list').innerHTML = '';
+    document.getElementById('bulk-progress-fill').style.width = '0%';
+    document.getElementById('bulk-progress-text').textContent = 'Ready to start';
+    document.getElementById('bulk-stat-done').textContent = '0 done';
+    document.getElementById('bulk-stat-total').textContent = '0 operations';
+    document.getElementById('bulk-stat-failed').style.display = 'none';
+    document.getElementById('bulk-current-op').style.display = 'none';
+    setBulkUIState('idle');
+  }
+
+  function handleBulkProgress(data) {
+    switch (data.type) {
+      case 'started':
+        bulkRunning = true;
+        if (data.items) { bulkItems = data.items.map(it => ({ ...it })); renderBulkBookList(); }
+        document.getElementById('bulk-stat-total').textContent = data.totalOps + ' operations';
+        updateBulkStats();
+        setBulkUIState('running');
+        updateBulkBadge(true);
+        break;
+
+      case 'item-start':
+        document.getElementById('bulk-current-op').style.display = 'flex';
+        document.getElementById('bulk-current-text').textContent = data.message || '';
+        // Mark current item as running
+        updateBulkItemUI(data.itemIndex, data.depth, data.phase, 'running');
+        break;
+
+      case 'item-update':
+        if (data.item) {
+          const idx = bulkItems.findIndex(it => it.bookId === data.item.bookId && it.depth === data.item.depth);
+          if (idx !== -1) bulkItems[idx] = { ...data.item };
+          else bulkItems.push({ ...data.item });
+          updateBulkItemRow(data.item);
+        }
+        updateBulkStatsFromData(data.doneCount, data.totalOps);
+        updateBulkProgress(data.doneCount, data.totalOps);
+        break;
+
+      case 'paused':
+        bulkRunning = false;
+        if (data.items) { bulkItems = data.items.map(it => ({ ...it })); renderBulkBookList(); }
+        document.getElementById('bulk-current-op').style.display = 'none';
+        updateBulkStatsFromData(data.doneCount, data.totalOps);
+        updateBulkProgress(data.doneCount, data.totalOps);
+        document.getElementById('bulk-progress-text').textContent = 'Paused — ' + data.doneCount + ' / ' + data.totalOps + ' operations done';
+        setBulkUIState('paused');
+        updateBulkBadge(false);
+        break;
+
+      case 'cancelled':
+        bulkRunning = false;
+        if (data.items) { bulkItems = data.items.map(it => ({ ...it })); renderBulkBookList(); }
+        document.getElementById('bulk-current-op').style.display = 'none';
+        updateBulkStatsFromData(data.doneCount, data.totalOps);
+        updateBulkProgress(data.doneCount, data.totalOps);
+        document.getElementById('bulk-progress-text').textContent = 'Cancelled — ' + data.doneCount + ' / ' + data.totalOps + ' operations done';
+        setBulkUIState('paused');
+        updateBulkBadge(false);
+        break;
+
+      case 'completed':
+        bulkRunning = false;
+        if (data.items) { bulkItems = data.items.map(it => ({ ...it })); renderBulkBookList(); }
+        document.getElementById('bulk-current-op').style.display = 'none';
+        updateBulkStatsFromData(data.doneCount, data.totalOps);
+        updateBulkProgress(data.doneCount, data.totalOps);
+        document.getElementById('bulk-progress-text').textContent = '✓ All operations completed!';
+        setBulkUIState('completed');
+        updateBulkBadge(false);
+        break;
+
+      case 'error':
+        bulkRunning = false;
+        document.getElementById('bulk-progress-text').textContent = 'Error: ' + (data.message || 'Unknown error');
+        setBulkUIState('idle');
+        updateBulkBadge(false);
+        break;
+    }
+  }
+
+  function setBulkUIState(state) {
+    const btnStart   = document.getElementById('btn-bulk-start');
+    const btnPause   = document.getElementById('btn-bulk-pause');
+    const btnResume  = document.getElementById('btn-bulk-resume');
+    const btnCancel  = document.getElementById('btn-bulk-cancel');
+    const btnClear   = document.getElementById('btn-bulk-clear');
+
+    btnStart.style.display  = state === 'idle' ? 'inline-flex' : 'none';
+    btnResume.style.display = state === 'paused' ? 'inline-flex' : 'none';
+    btnPause.style.display  = state === 'running' ? 'inline-flex' : 'none';
+    btnCancel.style.display = state === 'running' ? 'inline-flex' : 'none';
+    btnClear.style.display  = (state === 'idle' || state === 'paused' || state === 'completed') ? 'inline-flex' : 'none';
+
+    // Reset disabled states
+    btnPause.disabled  = false;
+    btnCancel.disabled = false;
+  }
+
+  function updateBulkStats() {
+    const totalOps = bulkItems.length * 2;
+    const doneCount = bulkItems.reduce((s, it) => s +
+      (['done', 'skipped'].includes(it.summaryStatus) ? 1 : 0) +
+      (['done', 'skipped'].includes(it.translationStatus) ? 1 : 0), 0);
+    const failedCount = bulkItems.reduce((s, it) => s +
+      (it.summaryStatus === 'failed' ? 1 : 0) +
+      (it.translationStatus === 'failed' ? 1 : 0), 0);
+    updateBulkStatsFromData(doneCount, totalOps, failedCount);
+    updateBulkProgress(doneCount, totalOps);
+  }
+
+  function updateBulkStatsFromData(doneCount, totalOps, failedCount) {
+    document.getElementById('bulk-stat-done').textContent = doneCount + ' done';
+    document.getElementById('bulk-stat-total').textContent = '/ ' + totalOps + ' operations';
+    const failEl = document.getElementById('bulk-stat-failed');
+    const fc = failedCount !== undefined ? failedCount :
+      bulkItems.reduce((s, it) => s + (it.summaryStatus === 'failed' ? 1 : 0) + (it.translationStatus === 'failed' ? 1 : 0), 0);
+    if (fc > 0) { failEl.textContent = fc + ' failed'; failEl.style.display = 'inline'; }
+    else { failEl.style.display = 'none'; }
+  }
+
+  function updateBulkProgress(doneCount, totalOps) {
+    const items = bulkItems;
+    const tot = totalOps !== undefined ? totalOps : items.length * 2;
+    const done = doneCount !== undefined ? doneCount : items.reduce((s, it) => s +
+      (['done', 'skipped'].includes(it.summaryStatus) ? 1 : 0) +
+      (['done', 'skipped'].includes(it.translationStatus) ? 1 : 0), 0);
+    const pct = tot > 0 ? Math.round((done / tot) * 100) : 0;
+    document.getElementById('bulk-progress-fill').style.width = pct + '%';
+    if (!bulkRunning && pct === 0) {
+      document.getElementById('bulk-progress-text').textContent = 'Ready to start';
+    }
+  }
+
+  function renderBulkBookList() {
+    const container = document.getElementById('bulk-book-list');
+    container.innerHTML = '';
+
+    // Group items by bookId
+    const books = [];
+    const seen = new Set();
+    for (const it of bulkItems) {
+      if (!seen.has(it.bookId)) {
+        seen.add(it.bookId);
+        books.push(it.bookId);
+      }
+    }
+
+    for (const bookId of books) {
+      const bookItems = bulkItems.filter(it => it.bookId === bookId);
+      const first = bookItems[0];
+      const row = createBulkBookRow(bookId, first.title, first.author, bookItems);
+      container.appendChild(row);
+    }
+  }
+
+  function createBulkBookRow(bookId, title, author, items) {
+    const row = document.createElement('div');
+    row.className = 'bulk-book-item';
+    row.dataset.bookId = bookId;
+
+    const infoDiv = document.createElement('div');
+    infoDiv.className = 'bulk-book-info';
+    infoDiv.innerHTML =
+      '<div class="bulk-book-title">' + escapeHtml(title) + '</div>' +
+      (author ? '<div class="bulk-book-author">' + escapeHtml(author) + '</div>' : '');
+
+    const badgesDiv = document.createElement('div');
+    badgesDiv.className = 'bulk-depth-badges';
+
+    for (const depth of DEPTHS) {
+      const item = items.find(it => it.depth === depth);
+      badgesDiv.appendChild(createDepthBadge(depth, item));
+    }
+
+    row.appendChild(infoDiv);
+    row.appendChild(badgesDiv);
+    return row;
+  }
+
+  function createDepthBadge(depth, item) {
+    const badge = document.createElement('div');
+    badge.className = 'bulk-depth-badge';
+    if (item) badge.dataset.bookId = item.bookId;
+    badge.dataset.depth = depth;
+
+    const label = document.createElement('div');
+    label.className = 'bulk-depth-label';
+    label.textContent = depth === 'shallow' ? 'Brief' : depth === 'medium' ? 'Detailed' : 'Deep';
+
+    const ops = document.createElement('div');
+    ops.className = 'bulk-ops';
+
+    const sumDot = document.createElement('div');
+    sumDot.className = 'bulk-op-dot' + (item ? ' ' + item.summaryStatus : ' pending');
+    sumDot.title = 'Summary: ' + (item ? item.summaryStatus : 'pending');
+    if (item && item.summaryStatus === 'failed' && item.summaryError) sumDot.title += ' — ' + item.summaryError;
+
+    const trDot = document.createElement('div');
+    trDot.className = 'bulk-op-dot' + (item ? ' ' + item.translationStatus : ' pending');
+    trDot.title = 'Translation: ' + (item ? item.translationStatus : 'pending');
+    if (item && item.translationStatus === 'failed' && item.translationError) trDot.title += ' — ' + item.translationError;
+
+    ops.appendChild(sumDot);
+    ops.appendChild(trDot);
+    badge.appendChild(label);
+    badge.appendChild(ops);
+    return badge;
+  }
+
+  function updateBulkItemRow(item) {
+    const row = document.querySelector(`.bulk-book-item[data-book-id="${item.bookId}"]`);
+    if (!row) return;
+    const badge = row.querySelector(`.bulk-depth-badge[data-depth="${item.depth}"]`);
+    if (!badge) return;
+    const dots = badge.querySelectorAll('.bulk-op-dot');
+    if (dots[0]) {
+      dots[0].className = 'bulk-op-dot ' + item.summaryStatus;
+      dots[0].title = 'Summary: ' + item.summaryStatus;
+      if (item.summaryStatus === 'failed' && item.summaryError) dots[0].title += ' — ' + item.summaryError;
+    }
+    if (dots[1]) {
+      dots[1].className = 'bulk-op-dot ' + item.translationStatus;
+      dots[1].title = 'Translation: ' + item.translationStatus;
+      if (item.translationStatus === 'failed' && item.translationError) dots[1].title += ' — ' + item.translationError;
+    }
+    // Highlight active row
+    const isActive = item.summaryStatus === 'running' || item.translationStatus === 'running';
+    row.classList.toggle('is-active', isActive);
+  }
+
+  function updateBulkItemUI(itemIndex, depth, phase, status) {
+    const item = bulkItems[itemIndex];
+    if (!item) return;
+    const row = document.querySelector(`.bulk-book-item[data-book-id="${item.bookId}"]`);
+    if (!row) return;
+    row.classList.add('is-active');
+    // Scroll into view
+    row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const badge = row.querySelector(`.bulk-depth-badge[data-depth="${depth}"]`);
+    if (!badge) return;
+    const dots = badge.querySelectorAll('.bulk-op-dot');
+    const dotIdx = phase === 'summary' ? 0 : 1;
+    if (dots[dotIdx]) dots[dotIdx].className = 'bulk-op-dot running';
+  }
+
+  function updateBulkBadge(running) {
+    const badge = document.getElementById('bulk-btn-badge');
+    const btn = document.getElementById('btn-bulk-generate');
+    if (running) {
+      badge.style.display = 'inline-block';
+      btn.classList.add('running');
+    } else {
+      badge.style.display = 'none';
+      btn.classList.remove('running');
+    }
+  }
 
   init();
 })();

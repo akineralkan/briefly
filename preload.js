@@ -26,5 +26,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   translateSummary: (summaryText) => ipcRenderer.invoke('translate-summary', summaryText),
   cancelTranslation: () => ipcRenderer.invoke('cancel-translation'),
   onTranslateProgress: (cb) => ipcRenderer.on('translate-progress', (_e, data) => cb(data)),
-  offTranslateProgress: () => ipcRenderer.removeAllListeners('translate-progress')
+  offTranslateProgress: () => ipcRenderer.removeAllListeners('translate-progress'),
+  loadTranslation: (bookId, depth) => ipcRenderer.invoke('load-translation', bookId, depth),
+  // Bulk Generation
+  startBulkGeneration: () => ipcRenderer.invoke('start-bulk-generation'),
+  pauseBulkGeneration: () => ipcRenderer.invoke('pause-bulk-generation'),
+  cancelBulkGeneration: () => ipcRenderer.invoke('cancel-bulk-generation'),
+  getBulkStatus: () => ipcRenderer.invoke('get-bulk-status'),
+  clearBulkJob: () => ipcRenderer.invoke('clear-bulk-job'),
+  onBulkProgress: (cb) => ipcRenderer.on('bulk-progress', (_e, data) => cb(data)),
+  offBulkProgress: () => ipcRenderer.removeAllListeners('bulk-progress')
 });

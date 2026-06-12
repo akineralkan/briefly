@@ -6,11 +6,15 @@ const AdmZip = require('adm-zip');
 let mainWindow;
 let cancelGeneration = false;
 let cancelTranslation = false;
+let isBulkRunning = false;
+let bulkPauseRequested = false;
+let bulkCancelRequested = false;
 const SUPPORTED_EXTENSIONS = ['.pdf', '.epub', '.mobi', '.djvu', '.cbz', '.cbr'];
 const DATA_FILE = path.join(app.getPath('userData'), 'library-data.json');
 const COVERS_DIR = path.join(app.getPath('userData'), 'covers');
 const API_KEY_FILE = path.join(app.getPath('userData'), 'api-key.json');
 const SUMMARIES_DIR = path.join(app.getPath('userData'), 'summaries');
+const BULK_JOB_FILE = path.join(app.getPath('userData'), 'bulk-job.json');
 
 function ensureCoversDir() {
   if (!fs.existsSync(COVERS_DIR)) {
@@ -422,6 +426,20 @@ function loadSummary(bookId, depth) {
 function saveSummaryFile(bookId, depth, data) {
   ensureSummariesDir();
   fs.writeFileSync(path.join(SUMMARIES_DIR, `${bookId}-${depth}.json`), JSON.stringify(data), 'utf-8');
+}
+
+function loadTranslation(bookId, depth) {
+  ensureSummariesDir();
+  const file = path.join(SUMMARIES_DIR, `${bookId}-${depth}-tr.json`);
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf-8'));
+  } catch (e) {}
+  return null;
+}
+
+function saveTranslationFile(bookId, depth, data) {
+  ensureSummariesDir();
+  fs.writeFileSync(path.join(SUMMARIES_DIR, `${bookId}-${depth}-tr.json`), JSON.stringify(data), 'utf-8');
 }
 
 // ── Text Extraction ─────────────────────────────────────────────────────────
@@ -903,3 +921,318 @@ ipcMain.handle('translate-summary', async (event, summaryText) => {
 });
 
 ipcMain.handle('cancel-translation', () => { cancelTranslation = true; return { success: true }; });
+
+ipcMain.handle('load-translation', (event, bookId, depth) => loadTranslation(bookId, depth));
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Bulk Generation Engine
+// ═══════════════════════════════════════════════════════════════════════════════
+
+async function performTranslationBulk(summaryText, apiKey) {
+  const TRANSLATE_CHUNK_SIZE = 28000;
+  const sections = summaryText.split(/(?=\n## )/);
+  const chunks = [];
+  let current = '';
+  for (const sec of sections) {
+    if (current.length + sec.length > TRANSLATE_CHUNK_SIZE && current.length > 0) {
+      chunks.push(current); current = sec;
+    } else {
+      current += sec;
+    }
+  }
+  if (current.trim()) chunks.push(current);
+
+  const total = chunks.length;
+  const translated = [];
+  for (let i = 0; i < total; i++) {
+    if (bulkCancelRequested) throw new Error('CANCELLED');
+    console.log('[Bulk/Translate] Chunk', (i + 1), '/', total);
+    const result = await callLLM(apiKey, [
+      { role: 'system', content: 'You are a professional translator. Translate the provided markdown text to Turkish. Preserve ALL markdown formatting exactly (headers, tables with | syntax, bullet points, bold, italic, horizontal rules). Translate only the text content — never change or omit any content, and never add explanations. Produce an exact word-for-word translation of every sentence and heading.' },
+      { role: 'user', content: 'Translate the following markdown text to Turkish:\n\n' + chunks[i] }
+    ], 8000);
+    if (!result || !result.trim()) throw new Error('Empty translation response for section ' + (i + 1));
+    translated.push(result);
+  }
+  return translated.join('\n\n');
+}
+
+function loadBulkJob() {
+  try {
+    if (fs.existsSync(BULK_JOB_FILE)) return JSON.parse(fs.readFileSync(BULK_JOB_FILE, 'utf-8'));
+  } catch (e) {}
+  return null;
+}
+
+function saveBulkJob(job) {
+  fs.writeFileSync(BULK_JOB_FILE, JSON.stringify(job), 'utf-8');
+}
+
+function createOrUpdateBulkJob(books) {
+  const DEPTHS = ['shallow', 'medium', 'deep'];
+  const existing = loadBulkJob();
+  const existingMap = new Map();
+  if (existing) {
+    for (const it of existing.items) existingMap.set(`${it.bookId}-${it.depth}`, it);
+  }
+
+  const items = [];
+  for (const book of books) {
+    for (const depth of DEPTHS) {
+      const key = `${book.id}-${depth}`;
+      if (existingMap.has(key)) {
+        const ex = existingMap.get(key);
+        // Keep existing status; refresh path/title
+        items.push({ ...ex, filePath: book.filePath, title: book.title, author: book.author || '' });
+      } else {
+        // New book — check disk to avoid re-generating cached results
+        const summaryExists = !!loadSummary(book.id, depth);
+        const translationExists = !!loadTranslation(book.id, depth);
+        items.push({
+          bookId: book.id,
+          filePath: book.filePath,
+          title: book.title,
+          author: book.author || '',
+          depth,
+          summaryStatus: summaryExists ? 'done' : 'pending',
+          translationStatus: translationExists ? 'done' : 'pending',
+          summaryError: null,
+          translationError: null
+        });
+      }
+    }
+  }
+
+  const job = {
+    version: 1,
+    createdAt: (existing && existing.createdAt) || new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    completedAt: null,
+    items
+  };
+  saveBulkJob(job);
+  return job;
+}
+
+function countBulkDoneOps(items) {
+  return items.reduce((sum, it) => {
+    return sum +
+      (['done', 'skipped'].includes(it.summaryStatus) ? 1 : 0) +
+      (['done', 'skipped'].includes(it.translationStatus) ? 1 : 0);
+  }, 0);
+}
+
+function cleanBulkItem(item) {
+  return {
+    bookId: item.bookId,
+    title: item.title,
+    author: item.author,
+    depth: item.depth,
+    summaryStatus: item.summaryStatus,
+    translationStatus: item.translationStatus,
+    summaryError: item.summaryError,
+    translationError: item.translationError
+  };
+}
+
+function sendBulkProgress(data) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('bulk-progress', data);
+  }
+}
+
+async function processBulkQueue() {
+  if (isBulkRunning) return;
+  isBulkRunning = true;
+  bulkCancelRequested = false;
+  bulkPauseRequested = false;
+
+  const apiKey = loadApiKey();
+  if (!apiKey) {
+    isBulkRunning = false;
+    sendBulkProgress({ type: 'error', message: 'API key not configured. Open Settings to add your API key.' });
+    return;
+  }
+
+  const job = loadBulkJob();
+  if (!job) {
+    isBulkRunning = false;
+    sendBulkProgress({ type: 'error', message: 'No bulk job found.' });
+    return;
+  }
+
+  const items = job.items;
+  const totalOps = items.length * 2;
+  sendBulkProgress({ type: 'started', totalOps, items: items.map(cleanBulkItem) });
+  console.log('[Bulk] Starting processing:', items.length, 'items (' + totalOps + ' total operations)');
+
+  for (let i = 0; i < items.length; i++) {
+    // Check pause/cancel before starting a new item
+    if (bulkCancelRequested || bulkPauseRequested) break;
+
+    const item = items[i];
+
+    // ── SUMMARY PHASE ────────────────────────────────────────────────────────
+    if (item.summaryStatus !== 'done' && item.summaryStatus !== 'skipped') {
+      // Double-check disk cache — may have been generated individually
+      const cached = loadSummary(item.bookId, item.depth);
+      if (cached && cached.summary) {
+        item.summaryStatus = 'done';
+        item.summaryError = null;
+        console.log('[Bulk] Summary already cached:', item.title, item.depth);
+      } else {
+        sendBulkProgress({
+          type: 'item-start', itemIndex: i, totalOps,
+          bookTitle: item.title, depth: item.depth, phase: 'summary',
+          message: 'Generating ' + item.depth + ' summary for "' + item.title + '"...'
+        });
+        console.log('[Bulk] Generating summary:', item.title, '|', item.depth);
+
+        cancelGeneration = false;
+        try {
+          await generateBookSummary(item.bookId, item.filePath, item.depth, apiKey);
+          item.summaryStatus = 'done';
+          item.summaryError = null;
+          console.log('[Bulk] Summary done:', item.title, '|', item.depth);
+        } catch (err) {
+          if (bulkCancelRequested) {
+            // Do not mark failed; keep pending for resume
+          } else if (bulkPauseRequested || err.message === 'CANCELLED') {
+            bulkPauseRequested = true;
+          } else {
+            item.summaryStatus = 'failed';
+            item.summaryError = err.message;
+            console.error('[Bulk] Summary failed:', item.title, '|', item.depth, '|', err.message);
+          }
+        }
+
+        job.updatedAt = new Date().toISOString();
+        saveBulkJob(job);
+
+        const doneAfterSummary = countBulkDoneOps(items);
+        sendBulkProgress({
+          type: 'item-update', itemIndex: i, totalOps, doneCount: doneAfterSummary,
+          item: cleanBulkItem(item)
+        });
+
+        if (bulkCancelRequested || bulkPauseRequested) break;
+      }
+    }
+
+    // ── TRANSLATION PHASE ────────────────────────────────────────────────────
+    if (item.summaryStatus === 'done' && item.translationStatus !== 'done' && item.translationStatus !== 'skipped') {
+      // Double-check disk cache
+      const cachedTr = loadTranslation(item.bookId, item.depth);
+      if (cachedTr) {
+        item.translationStatus = 'done';
+        item.translationError = null;
+        console.log('[Bulk] Translation already cached:', item.title, item.depth);
+      } else {
+        const summaryData = loadSummary(item.bookId, item.depth);
+        if (!summaryData || !summaryData.summary) {
+          item.translationStatus = 'skipped';
+        } else {
+          sendBulkProgress({
+            type: 'item-start', itemIndex: i, totalOps,
+            bookTitle: item.title, depth: item.depth, phase: 'translation',
+            message: 'Translating ' + item.depth + ' summary for "' + item.title + '"...'
+          });
+          console.log('[Bulk] Translating:', item.title, '|', item.depth);
+
+          try {
+            const translated = await performTranslationBulk(summaryData.summary, apiKey);
+            saveTranslationFile(item.bookId, item.depth, {
+              bookId: item.bookId,
+              depth: item.depth,
+              translated,
+              generatedAt: new Date().toISOString()
+            });
+            item.translationStatus = 'done';
+            item.translationError = null;
+            console.log('[Bulk] Translation done:', item.title, '|', item.depth);
+          } catch (err) {
+            if (bulkCancelRequested) {
+              // Keep pending for resume
+            } else {
+              item.translationStatus = 'failed';
+              item.translationError = err.message;
+              console.error('[Bulk] Translation failed:', item.title, '|', item.depth, '|', err.message);
+            }
+          }
+
+          job.updatedAt = new Date().toISOString();
+          saveBulkJob(job);
+
+          if (bulkCancelRequested) break;
+        }
+      }
+    }
+
+    const doneCount = countBulkDoneOps(items);
+    sendBulkProgress({
+      type: 'item-update', itemIndex: i, totalOps, doneCount,
+      item: cleanBulkItem(item)
+    });
+  }
+
+  isBulkRunning = false;
+  cancelGeneration = false;
+
+  const finalDone = countBulkDoneOps(items);
+  job.updatedAt = new Date().toISOString();
+
+  if (bulkCancelRequested) {
+    saveBulkJob(job);
+    console.log('[Bulk] Cancelled. Done:', finalDone, '/', job.items.length * 2);
+    sendBulkProgress({ type: 'cancelled', doneCount: finalDone, totalOps: job.items.length * 2, items: items.map(cleanBulkItem) });
+  } else if (bulkPauseRequested) {
+    saveBulkJob(job);
+    console.log('[Bulk] Paused. Done:', finalDone, '/', job.items.length * 2);
+    sendBulkProgress({ type: 'paused', doneCount: finalDone, totalOps: job.items.length * 2, items: items.map(cleanBulkItem) });
+  } else {
+    const allFinished = items.every(it =>
+      ['done', 'failed', 'skipped'].includes(it.summaryStatus) &&
+      ['done', 'failed', 'skipped'].includes(it.translationStatus)
+    );
+    if (allFinished) job.completedAt = new Date().toISOString();
+    saveBulkJob(job);
+    console.log('[Bulk] Completed. Done:', finalDone, '/', job.items.length * 2);
+    sendBulkProgress({ type: allFinished ? 'completed' : 'paused', doneCount: finalDone, totalOps: job.items.length * 2, items: items.map(cleanBulkItem) });
+  }
+}
+
+// ── Bulk IPC Handlers ────────────────────────────────────────────────────────
+
+ipcMain.handle('start-bulk-generation', async () => {
+  if (isBulkRunning) return { error: 'Already running', running: true };
+  const apiKey = loadApiKey();
+  if (!apiKey) return { error: 'API key not configured. Open Settings to add your API key.', running: false };
+  const libraryData = loadLibraryData();
+  const books = libraryData.books || [];
+  if (books.length === 0) return { error: 'No books in library.', running: false };
+  const job = createOrUpdateBulkJob(books);
+  processBulkQueue().catch(err => console.error('[Bulk] Fatal error:', err));
+  return { success: true, total: job.items.length, running: true };
+});
+
+ipcMain.handle('pause-bulk-generation', () => {
+  bulkPauseRequested = true;
+  return { success: true };
+});
+
+ipcMain.handle('cancel-bulk-generation', () => {
+  bulkCancelRequested = true;
+  cancelGeneration = true; // interrupt any in-progress LLM call
+  return { success: true };
+});
+
+ipcMain.handle('get-bulk-status', () => {
+  const job = loadBulkJob();
+  return { job, running: isBulkRunning };
+});
+
+ipcMain.handle('clear-bulk-job', () => {
+  if (isBulkRunning) return { error: 'Cannot clear while running.' };
+  if (fs.existsSync(BULK_JOB_FILE)) fs.unlinkSync(BULK_JOB_FILE);
+  return { success: true };
+});
