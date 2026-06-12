@@ -88,6 +88,12 @@ html, body {
   text-transform: uppercase;
 }
 
+.titlebar-logo-img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+
 .titlebar-controls {
   display: flex;
   -webkit-app-region: no-drag;

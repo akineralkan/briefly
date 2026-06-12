@@ -5,14 +5,59 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "dist": "electron-builder --win",
+    "pack": "electron-builder --dir",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": ["library", "books", "epub", "pdf"],
-  "author": "",
+  "keywords": [
+    "library",
+    "books",
+    "epub",
+    "pdf"
+  ],
+  "author": "Briefly",
   "license": "ISC",
   "type": "commonjs",
+  "build": {
+    "appId": "com.briefly.app",
+    "productName": "Briefly",
+    "icon": "assets/BrieflyLogo.ico",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**",
+      "assets/**"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/sharp/**",
+      "node_modules/@img/**"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/BrieflyLogo.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Briefly",
+      "installerIcon": "assets/BrieflyLogo.ico",
+      "uninstallerIcon": "assets/BrieflyLogo.ico"
+    }
+  },
   "devDependencies": {
-    "electron": "^41.3.0"
+    "electron": "^41.3.0",
+    "electron-builder": "^25.1.8",
+    "png-to-ico": "^3.0.1"
   },
   "dependencies": {
     "adm-zip": "^0.5.17",
